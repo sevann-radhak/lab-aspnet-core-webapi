@@ -31,11 +31,15 @@ project.lock.json
 # Local secrets (do not ignore appsettings.json: the lab key is a public placeholder)
 secrets.json
 appsettings.*.local.json
-/docs/*
+
+# Claude Code: personal settings and local state (settings.json is shared and IS committed)
+.claude/settings.local.json
+.claude/*.local.*
 
 # OS
 Thumbs.db
 Desktop.ini
 .DS_Store
 
-# docs/ is teaching content and must be committed
+# Local docs: never committed
+/docs/
