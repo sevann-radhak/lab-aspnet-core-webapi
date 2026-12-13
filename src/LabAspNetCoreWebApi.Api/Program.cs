@@ -2,8 +2,6 @@ using LabAspNetCoreWebApi.Api;
 using LabAspNetCoreWebApi.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Diagnostics;
-using Microsoft.AspNetCore.Mvc;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi;
 using System.Text;
@@ -12,6 +10,12 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 builder.Services.Configure<LabJwtOptions>(builder.Configuration.GetSection(LabJwtOptions.SectionName));
 builder.Services.Configure<LabFeatureOptions>(builder.Configuration.GetSection(LabFeatureOptions.SectionName));
+builder.Services.AddOptions<LabRateLimitOptions>()
+    .Bind(builder.Configuration.GetSection(LabRateLimitOptions.SectionName))
+    .Validate(
+        options => options.TokenPermitLimit > 0 && options.TokenWindowSeconds > 0,
+        "RateLimiting:TokenPermitLimit and RateLimiting:TokenWindowSeconds must be greater than zero.")
+    .ValidateOnStart();
 
 builder.Services.AddSingleton<LifetimeRegistry>();
 builder.Services.AddTransient<TransientProbe>();
@@ -46,17 +50,23 @@ builder.Services.AddAuthorization(options =>
 
 builder.Services.AddOpenApi(options =>
 {
-    options.AddDocumentTransformer((document, _, _) =>
+    _ = options.AddDocumentTransformer((document, _, _) =>
     {
         document.Info.Title = "lab-aspnet-core-webapi";
         document.Info.Version = "v1";
         document.Info.Description =
             """
-            Order of the pipeline: exception handling, request timing, OpenAPI and Swagger UI (Development only), authentication, authorization, then the endpoint.
+            Order of the pipeline: correlation id, exception handling, request timing, OpenAPI and Swagger UI (Development only), rate limiting, authentication, authorization, then the endpoint.
 
             Public operations do not require a token. For GET /lab/secure and GET /lab/admin, call POST /lab/token, copy accessToken, and use Authorize. Paste the token only, without the Bearer prefix.
 
-            A missing or invalid JSON body is a client error (400). An unexpected exception is a server error (500 ProblemDetails). GET /lab/boom is the 500 sample. GET /lab/anti-patterns/blocking returns 200 on purpose and is still a defect.
+            A missing or invalid JSON body is a client error (400). An unexpected exception is a server error (500 ProblemDetails). GET /lab/boom is the 500 sample. Outside Development the 500 detail is generic and the exception goes only to the server log.
+
+            Every ProblemDetails carries traceId and correlationId in its extensions, and every response carries the X-Correlation-Id header. A client X-Correlation-Id of up to 64 letters, digits, '-', '_', '.' or ':' is echoed back; any other value is replaced by the server trace id.
+
+            POST /lab/token is rate limited per client IP (fixed window, RateLimiting section). Over the limit it returns 429 ProblemDetails with Retry-After.
+
+            GET /lab/anti-patterns/blocking returns 200 on purpose and is still a defect. GET /lab/anti-patterns/async is the fix.
             """;
 
         document.Components ??= new OpenApiComponents();
@@ -73,7 +83,7 @@ builder.Services.AddOpenApi(options =>
         return Task.CompletedTask;
     });
 
-    options.AddOperationTransformer((operation, context, _) =>
+    _ = options.AddOperationTransformer((operation, context, _) =>
     {
         IList<object> metadata = context.Description.ActionDescriptor.EndpointMetadata;
         bool requiresAuth = metadata.OfType<IAuthorizeData>().Any()
@@ -91,46 +101,37 @@ builder.Services.AddOpenApi(options =>
         return Task.CompletedTask;
     });
 });
-builder.Services.AddProblemDetails();
+builder.Services.AddProblemDetails(options =>
+{
+    // Runs for every ProblemDetails written through IProblemDetailsService:
+    // ValidationProblem from endpoints, the exception handler, and the rate limiter.
+    options.CustomizeProblemDetails = context =>
+        CorrelationIdMiddleware.AddTo(context.ProblemDetails, context.HttpContext);
+});
+builder.Services.AddExceptionHandler<LabExceptionHandler>();
+
+// Malformed JSON throws BadHttpRequestException in every environment, so the exception handler
+// classifies it as 400 ProblemDetails. The framework default only throws in Development.
+builder.Services.Configure<RouteHandlerOptions>(options => options.ThrowOnBadRequest = true);
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    _ = options.AddPolicy(TokenRateLimiting.PolicyName, TokenRateLimiting.CreatePartition);
+    options.OnRejected = TokenRateLimiting.OnRejectedAsync;
+});
 
 WebApplication app = builder.Build();
 
-app.UseExceptionHandler(errorApp =>
-{
-    errorApp.Run(async context =>
-    {
-        Exception? error = context.Features.Get<IExceptionHandlerFeature>()?.Error;
-        bool isBadRequest = error is BadHttpRequestException;
-        int status = isBadRequest
-            ? StatusCodes.Status400BadRequest
-            : StatusCodes.Status500InternalServerError;
-
-        ProblemDetails problem = new()
-        {
-            Status = status,
-            Title = isBadRequest
-                ? "The request is invalid."
-                : "An unexpected error occurred.",
-            Detail = isBadRequest
-                ? "The request body is missing or is not valid JSON."
-                : "Lab global exception middleware returned ProblemDetails.",
-            Instance = context.Request.Path,
-        };
-
-        context.Response.StatusCode = status;
-        await context.Response.WriteAsJsonAsync(
-            problem,
-            options: null,
-            contentType: "application/problem+json");
-    });
-});
-
+// First, so the id exists before anything can fail and the header is set on every response.
+app.UseMiddleware<CorrelationIdMiddleware>();
+app.UseExceptionHandler();
 app.UseMiddleware<RequestTimingMiddleware>();
 
 if (app.Environment.IsDevelopment())
 {
-    app.MapOpenApi();
-    app.UseSwaggerUI(options =>
+    _ = app.MapOpenApi();
+    _ = app.UseSwaggerUI(options =>
     {
         options.SwaggerEndpoint("/openapi/v1.json", "lab-aspnet-core-webapi v1");
         options.DocumentTitle = "lab-aspnet-core-webapi";
@@ -141,6 +142,10 @@ if (app.Environment.IsDevelopment())
 }
 
 // HTTPS redirection omitted in this teaching lab so local HTTP tests stay simple.
+
+// After routing (implicit in WebApplication, so the endpoint's policy is known) and before authentication,
+// so a rejected request does not pay for JWT validation. Inside the timing middleware, so 429s are logged.
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -217,11 +222,15 @@ app.MapPost("/lab/token", (TokenRequest? request, TokenService tokens) =>
         "Only admin, compared case-insensitively, is written as the role claim. Null or any other role becomes reader. " +
         "Issuer, audience, and the signing key come from the Jwt configuration section. The key is a public lab placeholder. " +
         "No body, or a blank userName, returns 400 validation errors. Malformed JSON returns 400 ProblemDetails, not 500. " +
+        "Rate limited per client IP with a fixed window from the RateLimiting section (lab default: 10 requests per 60 seconds). " +
+        "Over the limit returns 429 ProblemDetails with a Retry-After header in seconds. " +
         "Copy accessToken into Authorize without the Bearer prefix.")
     .Accepts<TokenRequest>("application/json")
     .Produces<TokenResponse>(StatusCodes.Status200OK)
     .ProducesValidationProblem(StatusCodes.Status400BadRequest)
     .ProducesProblem(StatusCodes.Status400BadRequest)
+    .ProducesProblem(StatusCodes.Status429TooManyRequests)
+    .RequireRateLimiting(TokenRateLimiting.PolicyName)
     .AllowAnonymous();
 
 app.MapGet("/lab/secure", () => Results.Ok(new LabMessageResponse("Authenticated.")))
@@ -256,8 +265,10 @@ app.MapGet("/lab/boom", () =>
     .WithTags("Errors")
     .WithSummary("Throw an unhandled server exception")
     .WithDescription(
-        "No parameters. Throws InvalidOperationException on purpose so the exception middleware can turn it into HTTP 500 ProblemDetails. " +
-        "The JSON uses application/problem+json. This path is for unexpected failures. Validation and a missing body stay on 400.")
+        "No parameters. Throws InvalidOperationException on purpose so the exception handler can turn it into HTTP 500 ProblemDetails. " +
+        "The JSON uses application/problem+json and includes traceId and correlationId. " +
+        "In Development the detail names the exception. In any other environment the detail is generic and the exception is only logged. " +
+        "This path is for unexpected failures. Validation and a missing body stay on 400.")
     .ProducesProblem(StatusCodes.Status500InternalServerError)
     .AllowAnonymous();
 
@@ -277,8 +288,26 @@ app.MapGet("/lab/anti-patterns/blocking", () =>
     .WithSummary("Block a request thread on purpose")
     .WithDescription(
         "No parameters. Returns 200. The handler still calls GetResult() on an asynchronous delay, so a thread stays blocked until the delay finishes. " +
-        "Under concurrency that pattern exhausts the thread pool and slows unrelated requests. The fix is to await the work on the endpoint, not to raise the thread-pool minimum.")
+        "Under concurrency that pattern exhausts the thread pool and slows unrelated requests. The fix is to await the work on the endpoint, not to raise the thread-pool minimum. " +
+        "Kept on purpose as the visible defect. GET /lab/anti-patterns/async is the fixed version.")
     .Produces<BlockingSampleResponse>(StatusCodes.Status200OK)
+    .AllowAnonymous();
+
+app.MapGet("/lab/anti-patterns/async", async (CancellationToken cancellationToken) =>
+{
+    await Task.Delay(10, cancellationToken);
+    return Results.Ok(new AsyncSampleResponse(
+        "Same delay as the blocking endpoint, awaited. No thread is held while the delay runs.",
+        "awaited without blocking a thread"));
+})
+    .WithName("GetAsyncFix")
+    .WithTags("Performance")
+    .WithSummary("Await the same delay without blocking")
+    .WithDescription(
+        "No parameters. Returns 200. Same 10 ms delay as GET /lab/anti-patterns/blocking, but the handler awaits it, " +
+        "so the thread goes back to the pool while the delay runs. The request CancellationToken is passed down, " +
+        "so a client that disconnects stops the work. Compare both under load: the HTTP result is identical, the thread usage is not.")
+    .Produces<AsyncSampleResponse>(StatusCodes.Status200OK)
     .AllowAnonymous();
 
 app.Run();
@@ -291,8 +320,8 @@ static void DescribeTags(OpenApiDocument document)
         ["Dependency injection"] = "Transient, Scoped, and Singleton resolved inside one request scope.",
         ["Configuration"] = "Options binding. This lab uses IOptions, a startup snapshot.",
         ["Authentication"] = "Lab JWT issuance, authentication (401), and the admin role policy (403).",
-        ["Errors"] = "Unexpected failures mapped to ProblemDetails.",
-        ["Performance"] = "Intentional thread-pool defect. The HTTP status is still 200.",
+        ["Errors"] = "Unexpected failures mapped to ProblemDetails with traceId. Generic 500 detail outside Development.",
+        ["Performance"] = "Intentional thread-pool defect and its async fix. Both return 200; only the async one frees the thread.",
     };
 
     if (document.Tags is null)

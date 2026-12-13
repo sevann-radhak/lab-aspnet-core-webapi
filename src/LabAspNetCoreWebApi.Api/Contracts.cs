@@ -48,3 +48,9 @@ public sealed record BlockingSampleResponse(
     string Warning,
     [property: Description("Value produced by the blocked task.")]
     string Value);
+
+public sealed record AsyncSampleResponse(
+    [property: Description("What changed compared with the blocking endpoint.")]
+    string Note,
+    [property: Description("Value produced by the awaited task.")]
+    string Value);
