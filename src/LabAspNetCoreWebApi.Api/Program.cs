@@ -56,13 +56,13 @@ builder.Services.AddOpenApi(options =>
         document.Info.Version = "v1";
         document.Info.Description =
             """
-            Order of the pipeline: correlation id, exception handling, request timing, OpenAPI and Swagger UI (Development only), rate limiting, authentication, authorization, then the endpoint.
+            Order of the pipeline: correlation id, exception handling, status code pages, request timing, OpenAPI and Swagger UI (Development only), rate limiting, authentication, authorization, then the endpoint.
 
             Public operations do not require a token. For GET /lab/secure and GET /lab/admin, call POST /lab/token, copy accessToken, and use Authorize. Paste the token only, without the Bearer prefix.
 
             A missing or invalid JSON body is a client error (400). An unexpected exception is a server error (500 ProblemDetails). GET /lab/boom is the 500 sample. Outside Development the 500 detail is generic and the exception goes only to the server log.
 
-            Every ProblemDetails carries traceId and correlationId in its extensions, and every response carries the X-Correlation-Id header. A client X-Correlation-Id of up to 64 letters, digits, '-', '_', '.' or ':' is echoed back; any other value is replaced by the server trace id.
+            401, 403, 404 and 415 are ProblemDetails too. Every ProblemDetails carries traceId and correlationId in its extensions, and every response carries the X-Correlation-Id header. A client X-Correlation-Id of up to 64 letters, digits, '-', '_', '.' or ':' is echoed back; any other value is replaced by the server trace id.
 
             POST /lab/token is rate limited per client IP (fixed window, RateLimiting section). Over the limit it returns 429 ProblemDetails with Retry-After.
 
@@ -126,6 +126,10 @@ WebApplication app = builder.Build();
 // First, so the id exists before anything can fail and the header is set on every response.
 app.UseMiddleware<CorrelationIdMiddleware>();
 app.UseExceptionHandler();
+
+// Error statuses written without a body (401, 403, 404, 415) get a ProblemDetails from IProblemDetailsService.
+// Responses that already have a body, such as the 400, 429 and 500, are not touched.
+app.UseStatusCodePages();
 app.UseMiddleware<RequestTimingMiddleware>();
 
 if (app.Environment.IsDevelopment())

@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 
@@ -98,6 +99,44 @@ public class ErrorContractTests
         Assert.False(string.IsNullOrWhiteSpace(problem.RootElement.GetProperty("traceId").GetString()));
     }
 
+    [Theory]
+    [InlineData("GET", "/lab/secure", null, HttpStatusCode.Unauthorized)]
+    [InlineData("GET", "/lab/admin", "reader", HttpStatusCode.Forbidden)]
+    [InlineData("GET", "/does-not-exist", null, HttpStatusCode.NotFound)]
+    [InlineData("POST", "/lab/token", null, HttpStatusCode.UnsupportedMediaType)]
+    public async Task Statuses_without_a_body_return_problem_details(
+        string method,
+        string path,
+        string? role,
+        HttpStatusCode expected)
+    {
+        using WebApplicationFactory<Program> factory = CreateFactory("Production");
+        using HttpClient client = factory.CreateClient();
+        using HttpRequestMessage request = new(new HttpMethod(method), path);
+        if (method == "POST")
+        {
+            request.Content = new StringContent("not json", Encoding.UTF8, "text/plain");
+        }
+
+        if (role is not null)
+        {
+            string token = factory.Services.GetRequiredService<TokenService>().CreateToken("lab-user", role);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
+
+        HttpResponseMessage response = await client.SendAsync(request);
+
+        Assert.Equal(expected, response.StatusCode);
+        Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        using JsonDocument problem = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal((int)expected, problem.RootElement.GetProperty("status").GetInt32());
+        Assert.False(string.IsNullOrWhiteSpace(problem.RootElement.GetProperty("traceId").GetString()));
+        Assert.Equal(
+            response.Headers.GetValues(CorrelationIdMiddleware.HeaderName).Single(),
+            problem.RootElement.GetProperty("correlationId").GetString());
+        Assert.Equal(expected == HttpStatusCode.Unauthorized, response.Headers.WwwAuthenticate.Count > 0);
+    }
+
     [Fact]
     public async Task Responses_include_correlation_id_header()
     {
@@ -160,20 +199,22 @@ public class ErrorContractTests
         Assert.Equal(expected, CorrelationIdMiddleware.IsSafe(value));
     }
 
-    private static WebApplicationFactory<Program> CreateFactory(string environment, LogCapture? capture = null) =>
-        new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+    private static WebApplicationFactory<Program> CreateFactory(string environment, LogCapture? capture = null)
+    {
+        return new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
-            builder.UseEnvironment(environment);
+            _ = builder.UseEnvironment(environment);
             if (capture is not null)
             {
-                builder.ConfigureServices(services =>
+                _ = builder.ConfigureServices(services =>
                     services.AddLogging(logging =>
                     {
-                        logging.AddProvider(capture);
-                        logging.SetMinimumLevel(LogLevel.Information);
+                        _ = logging.AddProvider(capture);
+                        _ = logging.SetMinimumLevel(LogLevel.Information);
                     }));
             }
         });
+    }
 
     private sealed record LogEntry(LogLevel Level, string Message, Exception? Exception);
 
@@ -181,19 +222,30 @@ public class ErrorContractTests
     {
         public ConcurrentQueue<LogEntry> Entries { get; } = new();
 
-        public ILogger CreateLogger(string categoryName) => this;
+        public ILogger CreateLogger(string categoryName)
+        {
+            return this;
+        }
 
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+        {
+            return null;
+        }
 
-        public bool IsEnabled(LogLevel logLevel) => true;
+        public bool IsEnabled(LogLevel logLevel)
+        {
+            return true;
+        }
 
         public void Log<TState>(
             LogLevel logLevel,
             EventId eventId,
             TState state,
             Exception? exception,
-            Func<TState, Exception?, string> formatter) =>
+            Func<TState, Exception?, string> formatter)
+        {
             Entries.Enqueue(new LogEntry(logLevel, formatter(state, exception), exception));
+        }
 
         public void Dispose()
         {

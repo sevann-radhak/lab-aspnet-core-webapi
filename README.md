@@ -22,6 +22,7 @@ flowchart TD
     request[HTTP request]
     correlation[CorrelationIdMiddleware]
     errors[Exception handler<br/>LabExceptionHandler]
+    status[UseStatusCodePages]
     timing[RequestTimingMiddleware]
     swagger[Swagger UI and OpenAPI<br/>Development only]
     limiter[UseRateLimiter<br/>POST /lab/token only]
@@ -29,7 +30,7 @@ flowchart TD
     authz[UseAuthorization]
     endpoint[Endpoint]
 
-    request --> correlation --> errors --> timing --> swagger --> limiter --> authn --> authz --> endpoint
+    request --> correlation --> errors --> status --> timing --> swagger --> limiter --> authn --> authz --> endpoint
     limiter -->|over the limit| rejected[429 ProblemDetails<br/>Retry-After]
     endpoint -->|unhandled exception| errors
     endpoint -->|invalid JSON| errors
@@ -39,11 +40,25 @@ flowchart TD
 | --- | --- |
 | `CorrelationIdMiddleware` | Picks the correlation id and writes `X-Correlation-Id` on every response, error responses included. First, so the id exists before anything can fail. |
 | Exception handler | `UseExceptionHandler()` plus `LabExceptionHandler` (`IExceptionHandler`). Turns failures from later stages into `application/problem+json`. |
+| `UseStatusCodePages` | Writes a ProblemDetails for error statuses that have no body: 401, 403, 404 and 415. |
 | `RequestTimingMiddleware` | Logs method, path, status, and elapsed time after `next` returns. |
 | OpenAPI / Swagger UI | Development only. |
 | `UseRateLimiter` | Applies the `token` policy to `POST /lab/token`. After routing (implicit in `WebApplication`, so the endpoint's policy is known), inside timing (429s are logged), and before authentication (a rejected call does not pay for JWT validation). |
 | `UseAuthentication` | Validates the Bearer JWT and sets `HttpContext.User`. |
 | `UseAuthorization` | Enforces `RequireAuthorization` and the `AdminOnly` policy. |
+
+### Authentication before authorization
+
+`PipelineOrderTests` sends the same valid token to the same protected endpoint and changes only the registration.
+
+| Registration | Result |
+| --- | --- |
+| `UseAuthentication`, then `UseAuthorization` | 200 |
+| `UseAuthorization`, then `UseAuthentication` | 401. The policy runs before anything reads the token. |
+| `UseAuthorization` only | 200. `WebApplication` adds the missing authentication middleware at the start of the pipeline. |
+
+- Production failure (hypothetical): a refactor swaps the two lines. Every valid token gets 401, and the team looks for the problem in the token issuer.
+- What not to say: "if you forget `UseAuthentication`, the API returns 401". With `WebApplication` it is added for you. The defect is the wrong order.
 
 ## Dependency injection lifetimes
 
@@ -148,14 +163,14 @@ Malformed JSON throws `BadHttpRequestException` in every environment (`RouteHand
 
 ### Trace id and correlation id
 
-Every ProblemDetails written through `IProblemDetailsService` gets two extensions from `AddProblemDetails(o => o.CustomizeProblemDetails = ...)`: the endpoint's 400 `ValidationProblem`, the exception handler's 400 and 500, and the rate limiter's 429.
+Every ProblemDetails written through `IProblemDetailsService` gets two extensions from `AddProblemDetails(o => o.CustomizeProblemDetails = ...)`: the endpoint's 400 `ValidationProblem`, the exception handler's 400 and 500, the rate limiter's 429, and the 401, 403, 404 and 415 written by `UseStatusCodePages`.
 
 | Field | Value | Client controlled |
 | --- | --- | --- |
 | `traceId` | `Activity.Current?.Id ?? HttpContext.TraceIdentifier` | No |
 | `correlationId` | The client's `X-Correlation-Id` when it is safe, otherwise `traceId` | Yes, when safe |
 
-Every response, success or error, carries the `X-Correlation-Id` header with the correlation id. Statuses that the framework writes without a body, such as 401, 404 and 415, carry the header but no ProblemDetails.
+Every response, success or error, carries the `X-Correlation-Id` header with the correlation id. A client that accepts only `text/html` gets a plain text body for 401, 403, 404 and 415, with the same header.
 
 A client `X-Correlation-Id` is echoed when it is a single value of 1 to 64 characters using only letters, digits, `-`, `_`, `.` or `:`. That lets a caller follow its own id through our logs. Anything else (too long, spaces, line breaks, markup, several values) is ignored and the server `traceId` is used, so a client cannot inject text into logs or headers. `traceId` never comes from the client, so a caller cannot make two requests look like one trace.
 
@@ -165,8 +180,27 @@ A client `X-Correlation-Id` is echoed when it is a single value of 1 to 64 chara
 
 `GET /lab/anti-patterns/async` is the fix: the same 10 ms delay, awaited, with the request `CancellationToken` passed down. The thread goes back to the pool while the delay runs. Both return 200; only the thread usage differs. Raising the thread-pool minimum does not remove the block.
 
-- Production failure (hypothetical): a traffic peak hits a handler that blocks on a slow dependency. Workers run out, and even `/health` becomes slow.
-- What not to say: "async makes the request faster". One call takes the same time. What changes is how many calls the process can hold. The tests check that both endpoints return 200; this lab does not include a load test.
+Measured in this lab: 200 concurrent calls, default thread pool, 16 logical processors, one local machine. Two runs gave the same picture.
+
+| Endpoint under load | 200 calls | `/health` during the load | `/health` after the load stopped |
+| --- | --- | --- | --- |
+| `/lab/anti-patterns/async` | All 200 OK in under 0.3 s | 200 in a few milliseconds | 200 in a few milliseconds |
+| `/lab/anti-patterns/blocking` | None answered within 10 s | No answer within 5 s | 200 after about 45 s |
+
+The blocking handler needs two workers: one waits on `GetResult()` and another must run the task. When every worker is waiting, no worker is left to finish the tasks. The pool adds threads slowly, so the process recovers late.
+
+To repeat it, start the API, run the first command in one terminal, and the second one in another while the first is running:
+
+```powershell
+curl.exe -s --parallel --parallel-immediate --parallel-max 200 --max-time 10 -o NUL -w "%{http_code}\n" "http://localhost:5065/lab/anti-patterns/blocking?call=[1-200]"
+```
+
+```powershell
+curl.exe -s --max-time 5 -w "%{http_code} %{time_total}s" http://localhost:5065/health
+```
+
+- Production failure: the starvation above is observed in this lab. In production it is hypothetical: a traffic peak hits a handler that blocks on a slow dependency, the liveness probe times out, and the orchestrator restarts a process that had no crash.
+- What not to say: "async makes the request faster". One call takes the same time. What changes is how many calls the process can hold. The automated tests only check that both endpoints return 200. The measurement is manual, and the numbers belong to one machine. They are not a benchmark.
 
 ## Rate limiting
 
